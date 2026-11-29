@@ -116,7 +116,7 @@ jobs:
     name: Build (macOS universal DMG)
     needs: [check]
     if: needs.check.outputs.build == 'true'
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 180
     steps:
       # The commit the `check` job looked at, not `main` half an hour later.
