@@ -341,10 +341,17 @@ impl WordApp {
             self.stop_dictating();
             return Ok(json!({ "listening": false }));
         }
-        // The recogniser is a program on this computer; the browser build has none to reach.
+        # The recogniser is a program on this computer; the browser build has none to reach.
         if cfg!(target_arch = "wasm32") {
             let msg = crate::i18n::t("Dictation needs the desktop app: it records through a speech service installed on this computer.").to_string();
             self.status(msg.clone());
+            return Err(msg);
+        }
+        // Say so before the background thread does: a click that hears nothing back looks dead.
+        // `status_long` because the message carries two download links the user has to read.
+        if crate::dictate::available().is_none() {
+            let msg = crate::dictate::explain("no_service");
+            self.status_long(msg.clone());
             return Err(msg);
         }
         let before = before_caret(self);
