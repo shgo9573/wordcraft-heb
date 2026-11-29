@@ -1,0 +1,295 @@
+# The macOS build: a **universal DMG** (Apple silicon + Intel) per update, and its release.
+#
+# Built only when there is something to build. A commit that already has a macOS release of its own
+# version is not built again: the `check` job reads the newest `v<version>-he.mac.<n>` release's
+# body, which names the commit it was built from, and the build starts only when `main` carries
+# another commit. So the daily schedule costs a few seconds on a day upstream changed nothing, and
+# so does a push that changes nothing to build. A build that failed leaves no release, so the next
+# run picks it up; `workflow_dispatch` has a box to build anyway.
+#
+# The same code and the same interface catalogs as the Windows build in `sync-upstream.yml` and the
+# Linux build in `linux-release.yml`: this fork's Hebrew overlay (`i18n-he/`, `crates/proof-he/`,
+# the Hebrew fonts `fetch_fonts.py` adds to the embedded craft-fonts set) on upstream's `main`. The
+# packaging is upstream's `packaging/macos/package.sh`, unchanged, with `--arch universal`:
+#
+#   wordcraft-<version>-macos-universal.dmg        WordCraft.app, dragged to Applications
+#   wordcraft-cli-<version>-macos-universal.zip    the headless CLI
+#
+# One universal binary covers both Apple silicon (M1–M4) and Intel Macs: the two slices are built
+# and `lipo`ed together. Ad-hoc signed — this fork has no Apple Developer certificate, so on first
+# open macOS asks for a right-click › Open (Gatekeeper); the release notes say so.
+#
+# Published as `v<version>-he.mac.<n>` — beside the Windows release `v<version>-he.win.<n>` and the
+# Linux one `v<version>-he.lin.<n>` of the same update, never inside them: each platform builds in
+# its own workflow, and a release names one platform. `n` climbs with every new commit, so a fix on
+# a version upstream already shipped still reaches a download.
+name: Hebrew macOS build (DMG, universal)
+
+on:
+  schedule:
+    # Four times a day, as the Linux build: the Windows sync merges upstream at 04:17, and its push
+    # starts no workflow (a `GITHUB_TOKEN` push never does), so the schedule is what finds the new
+    # commit. A scheduled run can start late, so the first attempt may look at the old commit — the
+    # gate makes the later attempts free, and one of them picks the update up the same day.
+    - cron: "53 4,10,16,22 * * *"
+  workflow_dispatch:
+    inputs:
+      force-build:
+        description: "Build even when this commit already has a macOS release"
+        type: boolean
+        default: false
+  # The daily sync pushes its merge here, and a merged pull request is an update too: both start a
+  # build, and the `check` job is what keeps it from building the same commit twice.
+  push:
+    branches: [main]
+    paths:
+      - "i18n-he/**"
+      - "crates/ui-egui/src/**"
+      - "crates/proof-he/**"
+      - "crates/engine/src/**"
+      - "crates/layout/src/**"
+      - "**/Cargo.toml"
+      - ".github/workflows/macos-release.yml"
+
+permissions:
+  contents: write
+
+# One macOS build at a time: the push of a merge and the schedule can land on the same commit, and
+# the second one has to see the first one's release before it decides.
+concurrency:
+  group: hebrew-macos
+  cancel-in-progress: false
+
+env:
+  CRAFT_FONTS_REF: b076417b5880bd4154bd22f00695b1d28c6bea83
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # Seconds, not minutes: the version, the commit, and whether that commit is already published.
+  check:
+    name: Is there an update to build?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.update.outputs.build }}
+      version: ${{ steps.update.outputs.version }}
+      commit: ${{ steps.update.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: The version, the commit, and whether this commit already has a release
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force-build }}
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
+            in_pkg && $1 == "version" { gsub(/[\" ]/, "", $3); print $3; exit }
+          ' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          build=true
+          if [ "${FORCE:-}" != "true" ]; then
+            # `v0.18.1-he.mac.3` sorts by its last field with `sort -t. -k5 -n`.
+            latest=$(gh release list --limit 100 --json tagName --jq '.[].tagName' |
+              grep -E "^v${version}-he\.mac\.[0-9]+$" | sort -t. -k5 -n | tail -1 || true)
+            if [ -n "$latest" ] && gh release view "$latest" --json body --jq .body | grep -q "commit: ${commit}"; then
+              echo "::notice::$latest already carries ${commit:0:7}: nothing to build"
+              build=false
+            fi
+          fi
+          echo "WordCraft $version, commit ${commit:0:7}, build=$build" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "build=$build"
+            echo "version=$version"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (macOS universal DMG)
+    needs: [check]
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-14
+    timeout-minutes: 180
+    steps:
+      # The commit the `check` job looked at, not `main` half an hour later.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+      - name: Check the Hebrew catalogs and the code overlay
+        env:
+          EXPECTED_VERSION: ${{ needs.check.outputs.version }}
+        run: |-
+          set -euo pipefail
+          version=$(awk '
+            /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
+            in_pkg && $1 == "version" { gsub(/[\" ]/, "", $3); print $3; exit }
+          ' Cargo.toml)
+          if [ "$version" != "$EXPECTED_VERSION" ]; then
+            echo "::error::checked out $version, but the check job saw $EXPECTED_VERSION"
+            exit 1
+          fi
+          rev=$(tr -d '[:space:]' < craft-i18n.rev)
+          curl -fsSL -o "$RUNNER_TEMP/craft-i18n.tar.gz" "https://codeload.github.com/storytold/craft-i18n/tar.gz/$rev"
+          mkdir -p "$RUNNER_TEMP/craft-i18n"
+          tar -xzf "$RUNNER_TEMP/craft-i18n.tar.gz" -C "$RUNNER_TEMP/craft-i18n" --strip-components=1
+          python3 i18n-he/tools/check.py --craft-i18n "$RUNNER_TEMP/craft-i18n"
+          python3 i18n-he/tools/apply_code_overlay.py --check
+          python3 i18n-he/tools/record_code_overlay.py --check
+          # Upstream's `Cargo.lock` does not know `crates/proof-he`, and `package.sh` builds with
+          # `--locked`.
+          python3 i18n-he/tools/lock_he.py --check
+      # Voice › Dictate (a patch of its own, `i18n-he/tools/dictate_patch.py`): a release that has
+      # already been decided is not stopped by it — when the patch no longer fits, the build goes
+      # without it and the log says so.
+      - name: Put the dictation patch in place
+        run: |
+          if ! python3 i18n-he/tools/dictate_patch.py --apply; then
+            echo "::warning::the dictation patch no longer applies; building without it"
+            python3 i18n-he/tools/dictate_patch.py --remove || true
+          fi
+          python3 i18n-he/tools/lock_he.py
+      # A universal build compiles for both Apple silicon and Intel and `lipo`s the two slices
+      # (packaging/macos/package.sh); both targets have to be installed.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: hebrew-macos-universal
+      - name: Interface catalogs, with Hebrew laid over craft-i18n
+        run: |-
+          set -euo pipefail
+          python3 i18n-he/tools/assemble.py --craft-i18n "$RUNNER_TEMP/craft-i18n" --out "$RUNNER_TEMP/craft-i18n-he"
+          {
+            echo "CRAFT_I18N_DIR=$RUNNER_TEMP/craft-i18n-he"
+            echo "CRAFT_I18N_REQUIRED=1"
+          } >> "$GITHUB_ENV"
+      - name: The suite's fonts, when they can be fetched (a build without them warns and uses the system's)
+        run: |-
+          set -euo pipefail
+          if curl -fsSL -o "$RUNNER_TEMP/craft-fonts.tar.gz" "https://codeload.github.com/storytold/craft-fonts/tar.gz/${CRAFT_FONTS_REF}"; then
+            mkdir -p "$RUNNER_TEMP/craft-fonts"
+            tar -xzf "$RUNNER_TEMP/craft-fonts.tar.gz" -C "$RUNNER_TEMP/craft-fonts" --strip-components=1
+            echo "CRAFT_FONTS_DIR=$RUNNER_TEMP/craft-fonts" >> "$GITHUB_ENV"
+          else
+            echo "::warning::craft-fonts ${CRAFT_FONTS_REF} could not be fetched; building with the installed fonts"
+          fi
+      # The Hebrew fonts this fork adds (David Libre, Frank Ruhl Libre, Heebo, Rubik …) go into the
+      # craft-fonts set the build embeds: every build fetches them at their pinned hashes, nothing
+      # of theirs is committed. Without craft-fonts they cannot be embedded, and the step says so.
+      - name: The Hebrew fonts beside craft-fonts' own
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |-
+          set -euo pipefail
+          if [ -z "${CRAFT_FONTS_DIR:-}" ]; then
+            echo "::warning::no craft-fonts checkout, so the Hebrew fonts are not embedded either"
+            exit 0
+          fi
+          python3 i18n-he/tools/fetch_fonts.py --into "$CRAFT_FONTS_DIR"
+      - name: Build and package (the DMG)
+        # `package.sh --arch universal` builds both slices, lipo's them, ad-hoc signs the app (no
+        # MACOS_SIGN_IDENTITY here: this fork has no Apple certificate, so nothing is notarized)
+        # and packs the DMG and the CLI zip. Annotate the log on failure, so the run page names
+        # the file and line that broke without downloading the log.
+        run: |
+          set +e
+          packaging/macos/package.sh --arch universal 2>&1 | tee "$RUNNER_TEMP/package-macos.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            python3 i18n-he/tools/rust_failures.py --annotate --title "The macOS build failed" "$RUNNER_TEMP/package-macos.log"
+            exit "$status"
+          fi
+      - name: What was built
+        run: ls -lh dist/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wordcraft-${{ needs.check.outputs.version }}-hebrew-macos-universal
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish the macOS release
+    needs: [check, build]
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: wordcraft-${{ needs.check.outputs.version }}-hebrew-macos-universal
+          path: dist
+      - name: Release a DMG for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: |-
+          set -euo pipefail
+          # Each build of a new commit gets the next number, so a fix reaches a download without
+          # waiting for upstream to bump the version — and a build of the commit already published
+          # does nothing.
+          latest=$(gh release list --limit 100 --json tagName --jq '.[].tagName' |
+            grep -E "^v${VERSION}-he\.mac\.[0-9]+$" | sort -t. -k5 -n | tail -1 || true)
+          n=1
+          if [ -n "$latest" ]; then
+            if gh release view "$latest" --json body --jq .body | grep -q "commit: ${COMMIT}"; then
+              echo "::notice::$latest already carries ${COMMIT:0:7}; today's build is on this run's artifacts"
+              exit 0
+            fi
+            n=$(( ${latest##*.} + 1 ))
+          fi
+          tag="v${VERSION}-he.mac.${n}"
+          echo "publishing $tag for ${COMMIT:0:7}"
+          {
+            sha256sum ./dist/*
+          } > "$RUNNER_TEMP/sums.txt"
+          mv "$RUNNER_TEMP/sums.txt" ./dist/SHA256SUMS.txt
+          cat >"$RUNNER_TEMP/notes.md" <<'NOTES'
+          WordCraft __VERSION__ של המאגר המקורי storytold/wordcraft, עם ממשק בעברית — ל-macOS.
+
+          - **להתקנה:** `wordcraft-__VERSION__-macos-universal.dmg` — פתיחת ה-DMG וגרירת
+            WordCraft.app לתיקיית Applications. קובץ אחד ל-Apple silicon (M1–M4) ול-Intel כאחד.
+          - **בהפעלה הראשונה:** החתימה היא חתימה מקומית (ad-hoc) — לחיצה ימנית על WordCraft.app ›
+            Open, ואישור בתיבת הדו-שיח. אפל לא מכירה את החתימה, ו-macOS שואל פעם אחת.
+          - **שורת הפקודות:** `wordcraft-cli-__VERSION__-macos-universal.zip` — ה-CLI בלי הממשק.
+          - `SHA256SUMS.txt` לבדיקת שלמות ההורדה.
+          - הממשק: עברית כברירת מחדל, ואנגלית וכל שאר השפות לפי בחירה (File › Options › Interface
+            language). כששפת הממשק עברית כל הממשק מתהפך לימין-שמאל.
+          - הבסיס מתעדכן כל יום מהמאגר המקורי, ו-build חדש נוצר רק כשיש עדכון.
+
+          Built from storytold/wordcraft with the Hebrew interface in `i18n-he/`, commit: COMMIT.
+
+          WordCraft __VERSION__ from storytold/wordcraft, built with the Hebrew interface in
+          `i18n-he/`, for macOS (universal: Apple silicon and Intel):
+
+          - **Install:** `wordcraft-__VERSION__-macos-universal.dmg` — open it and drag
+            WordCraft.app to Applications. One file covers Apple silicon (M1–M4) and Intel Macs.
+          - **On first open:** the app is ad-hoc signed (this fork has no Apple Developer
+            certificate), so right-click WordCraft.app › Open and confirm once.
+          - **Command line:** `wordcraft-cli-__VERSION__-macos-universal.zip` — the headless CLI.
+          - `SHA256SUMS.txt` carries the checksums of the downloads.
+
+          The interface opens in **Hebrew** (this fork's default; File ▸ Options ▸ Interface
+          language has English, `Automatic` and every other language, and a choice is kept), and it
+          mirrors right to left while the interface language is Hebrew. Rebuilt automatically from
+          upstream's newest `main`, and only when there is an update to build.
+          NOTES
+          sed -i -e "s/__VERSION__/${VERSION}/g" -e "s/COMMIT/${COMMIT}/g" "$RUNNER_TEMP/notes.md"
+          gh release create "$tag" ./dist/* \
+            --target main \
+            --title "WordCraft ${VERSION} בעברית (macOS)" \
+            --notes-file "$RUNNER_TEMP/notes.md"
