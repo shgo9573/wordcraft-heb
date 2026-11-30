@@ -341,7 +341,7 @@ impl WordApp {
             self.stop_dictating();
             return Ok(json!({ "listening": false }));
         }
-        # The recogniser is a program on this computer; the browser build has none to reach.
+        // The recogniser is a program on this computer; the browser build has none to reach.
         if cfg!(target_arch = "wasm32") {
             let msg = crate::i18n::t("Dictation needs the desktop app: it records through a speech service installed on this computer.").to_string();
             self.status(msg.clone());
