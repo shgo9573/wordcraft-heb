@@ -149,7 +149,15 @@ jobs:
                 # A workflow stays this fork's (see the block that restores `.github/workflows/`
                 # before the commit): a conflict there is settled as ours.
                 case "$file" in
-                  .github/workflows/*) git checkout --ours -- "$file" && git add -- "$file" && continue ;;
+                  .github/workflows/*)
+                    if git cat-file -e "$before:$file" 2>/dev/null; then
+                      git checkout "$before" -- "$file"
+                    else
+                      # Deleted in this fork: there is no stage-2 (ours) to check out.
+                      git rm -f -- "$file"
+                    fi
+                    continue
+                    ;;
                 esac
                 # `.gitattributes` and `Cargo.lock` are both sides' files: upstream's version, then
                 # the overlay puts this fork's lines back (`.gitattributes`) and `lock_he.py`
@@ -190,6 +198,10 @@ jobs:
             # the same line. It is dropped from `i18n-he/code-overlay.json` here, and the merge
             # commit carries the drop: a person reads it in the diff and can write the change again
             # for the new layout. What still applies is kept and applied below.
+            # A clean merge can retain some or all of the independent dictation patch.
+            # Recording/pruning deliberately refuses that tree, so remove it first; the
+            # feature is reapplied after the Hebrew overlay below. Do not ignore failures.
+            python3 i18n-he/tools/dictate_patch.py --remove
             python3 i18n-he/tools/record_code_overlay.py --prune
             python3 i18n-he/tools/apply_code_overlay.py
             # The lockfile knows this fork's Hebrew proofer, whatever the merge left of it (upstream
