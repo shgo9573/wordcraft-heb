@@ -544,6 +544,15 @@ def copy_new_files(root: Path, code: Path, check: bool, missing: list[str]) -> l
     return notes
 
 
+def proofing_language_count(source: str) -> str:
+    """Size the proofing array from its rows, including languages added upstream."""
+    pattern = r'(const PROOFING_LANGUAGES: \[\(&str, &str\); )(\d+)(\] = \[)(.*?)(\n\];)'
+    def resize(match: re.Match) -> str:
+        count = len(re.findall(r'^\s*\("[^"\n]+",\s*"[^"\n]+"\),', match[4], re.M))
+        return match[1] + str(count) + match[3] + match[4] + match[5]
+    return re.sub(pattern, resize, source, flags=re.S)
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -603,6 +612,10 @@ def main() -> int:
                 if not applied(source, hunk):
                     wanted = hunk.get("insert", hunk.get("new", hunk.get("old", "")))
                     missing.append(f"{path.relative_to(root)}: no `{wanted.strip().splitlines()[0][:70]}`")
+        language = root / "crates/ui-egui/src/ribbon/language.rs"
+        text = language.read_text(encoding="utf-8")
+        if proofing_language_count(text) != text:
+            missing.append("ribbon/language.rs: incorrect PROOFING_LANGUAGES array length")
         missing += copy_new_files(root, code, check=True, missing=[])
         for line in missing:
             print(f"error: {line}", file=sys.stderr)
@@ -634,6 +647,13 @@ def main() -> int:
             changed += 1
         for note in notes:
             print(note)
+    language = root / "crates/ui-egui/src/ribbon/language.rs"
+    text = language.read_text(encoding="utf-8")
+    sized = proofing_language_count(text)
+    if sized != text:
+        language.write_text(sized, encoding="utf-8", newline="\n")
+        changed += 1
+        print("ribbon/language.rs: sized PROOFING_LANGUAGES from its rows")
     for note in copy_new_files(root, code, check=False, missing=[]):
         print(note)
         changed += 1

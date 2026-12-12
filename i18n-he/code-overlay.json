@@ -141,10 +141,6 @@
  ],
  "crates/ui-egui/src/ribbon/language.rs": [
   {
-   "new": "pub(crate) const PROOFING_LANGUAGES: [(&str, &str); 17] = [\n",
-   "old": "pub(crate) const PROOFING_LANGUAGES: [(&str, &str); 16] = [\n"
-  },
-  {
    "after": "    (\"es-UY\", \"Spanish (Uruguay)\"),\n",
    "insert": "    (\"he-IL\", \"Hebrew\"),\n"
   },
