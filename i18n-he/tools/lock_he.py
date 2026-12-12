@@ -133,6 +133,15 @@ def fix(lock: str, root: Path) -> tuple[str, list[str]]:
             at = lock.find("\n[[package]]", at) + 1 if lock.find("\n[[package]]", at) >= 0 else len(lock)
         lock = lock[:at] + entry + lock[at:]
         notes.append(f"Cargo.lock: {MEMBER} {version}")
+    else:
+        # A clean three-way merge retains our fork-only package unchanged when
+        # upstream bumps the workspace version. Keep its inherited version in sync.
+        span = package_block(lock, MEMBER)
+        block = lock[span[0] : span[1]]
+        updated = re.sub(r'^version = "[^"]+"$', f'version = "{version}"', block, count=1, flags=re.M)
+        if updated != block:
+            lock = lock[: span[0]] + updated + lock[span[1] :]
+            notes.append(f"Cargo.lock: {MEMBER} updated to {version}")
     for member in members_depending_on_it(root):
         deps = dep_lines(lock, member)
         if not deps:
