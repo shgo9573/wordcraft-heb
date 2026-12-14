@@ -61,6 +61,7 @@ impl Slot {
             break_after: false,
             obj_h,
             obj_d,
+            run_h: 0.0,
             dot: false,
             kern: 0.0,
             font_notice: 0,
@@ -115,6 +116,10 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     // Indents in characters are measured in the paragraph mark's font size.
     if rp.indent_chars.iter().any(|c| *c != 0.0) {
         rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
+    }
+    // Spacing in lines: a line is the section's line pitch when it has a line grid.
+    if rp.space_lines.iter().any(|l| *l != 0.0) {
+        rp.set_line_unit(env.grid.line.unwrap_or(wordcraft_doc::resolve::LINE_UNIT));
     }
     list_indents(&mut rp, p, env);
     // An empty paragraph that ends a section shows no shading and no borders, whether the next
@@ -237,7 +242,7 @@ impl<'a> Shaped<'a> {
             Some(last) if last.end == range.start => last.end = range.end,
             _ => self.left.push(range.clone()),
         }
-        let si = self.b.style(rc, None, false);
+        let si = self.b.style(rc, None, false, false);
         let g = self.b.glyphs.len() as u32;
         // Word still prints the note of a hidden reference mark (and numbers it); a deleted
         // reference is gone from the final text, note and all.
@@ -282,7 +287,7 @@ impl<'a> Shaped<'a> {
             }
             before = "";
             seg = i + c.len_utf8();
-            let style = self.b.style(rc, None, false);
+            let style = self.b.style(rc, None, false, false);
             let slot = Slot { start: range.start + i, end: range.start + i + c.len_utf8(), style, g: self.b.glyphs.len() as u32 };
             self.special(cx, c, slot, (rc, props));
         }
@@ -755,7 +760,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     cx.shown = shown_text(&cx);
     let mut sh = Shaped::new(b, env.eq_number);
     let mark_rc = cx.res.char(&p.mark);
-    let mark_style = sh.b.style(&mark_rc, None, false);
+    let mark_style = sh.b.style(&mark_rc, None, false, false);
     for (range, props) in p.run_ranges() {
         sh.run(&cx, range, props);
     }
