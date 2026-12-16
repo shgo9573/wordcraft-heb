@@ -3669,6 +3669,156 @@ fn language_document_scope_is_refused_under_protection() {
     }
 }
 
+/// #5861: Verifies revision range mapping across lowercase expansions (e.g. İ -> i\u{0307}).
+#[test]
+fn compare_maps_revision_ranges_across_lowercase_expansions() {
+    let mut orig = Document::from_text("i\u{0307}x keep old");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 3, &|c| {
+            c.bold = Some(true);
+            c.ins = Some(0);
+        });
+        let _ = p.format(3, 5, &|c| {
+            c.italic = Some(true);
+            c.ins = Some(0);
+        });
+    }
+    let mut rev = Document::from_text("İx keep new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 2, &|c| c.bold = Some(true));
+        let _ = p.format(2, 4, &|c| c.italic = Some(true));
+    }
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-case-exp-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let expanded_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "İ").unwrap();
+    assert_eq!(expanded_run.1.bold, Some(true));
+    assert_eq!(expanded_run.1.fmt_change, None);
+    let suffix_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "x ").unwrap();
+    assert_eq!(suffix_run.1.bold, None);
+    assert_eq!(suffix_run.1.italic, Some(true));
+    assert_eq!(suffix_run.1.fmt_change, None);
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
+
+/// #5861: Verifies revision range mapping across Greek final sigma and whitespace normalization.
+#[test]
+fn compare_maps_revision_ranges_across_greek_final_sigma() {
+    let mut orig = Document::from_text("ΟΣ\t\tx keep old");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 4, &|c| {
+            c.bold = Some(true);
+            c.ins = Some(0);
+        });
+        let _ = p.format(4, 6, &|c| c.ins = Some(0));
+        let _ = p.format(6, 8, &|c| {
+            c.italic = Some(true);
+            c.ins = Some(0);
+        });
+    }
+    let mut rev = Document::from_text("ος\tx keep new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 4, &|c| c.bold = Some(true));
+        let _ = p.format(5, 7, &|c| c.italic = Some(true));
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-greek-sigma-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false, "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let sigma_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "ος").unwrap();
+    assert_eq!(sigma_run.1.bold, Some(true));
+    assert_eq!(sigma_run.1.fmt_change, None);
+    let suffix_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "x ").unwrap();
+    assert_eq!(suffix_run.1.italic, Some(true));
+    assert_eq!(suffix_run.1.fmt_change, None);
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
+
+/// #5861: Leading whitespace keeps its formatting when `whiteSpace: false` normalizes runs.
+#[test]
+fn compare_preserves_leading_whitespace_formatting_when_whitespace_ignored() {
+    let mut orig = Document::from_text("\tfoo old");
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 1, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 7, props: CharProps { italic: Some(true), ..Default::default() } },
+        ];
+    }
+    let mut rev = Document::from_text("\t\tfoo new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 2, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 7, props: CharProps { italic: Some(true), ..Default::default() } },
+        ];
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-lead-ws-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let tab_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].starts_with('\t')).unwrap();
+    assert_eq!(tab_run.1.bold, Some(true), "leading tab keeps bold formatting");
+    assert_eq!(tab_run.1.fmt_change, None, "leading tab has no spurious fmt_change");
+}
+
+/// #5861: Trailing whitespace keeps its original formatting on Reject when `whiteSpace: false`.
+#[test]
+fn compare_preserves_trailing_whitespace_formatting_when_whitespace_ignored() {
+    let mut orig = Document::from_text("foo\t old");
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 4, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 1, props: CharProps { italic: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 3, props: CharProps::default() },
+        ];
+    }
+    let mut rev = Document::from_text("FOO\t new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 3, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run {
+                len: 1,
+                props: CharProps { bold: Some(true), underline: Some(wordcraft_doc::props::Underline::Single), ..Default::default() },
+            },
+            wordcraft_doc::Run { len: 1, props: CharProps { italic: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 3, props: CharProps::default() },
+        ];
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-trail-ws-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false, "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    let tab_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains('\t')).unwrap();
+    assert_eq!(tab_run.1.bold, Some(true), "rejected trailing tab restores original bold");
+    assert_eq!(tab_run.1.italic, None, "rejected trailing tab is not italic");
+    assert_eq!(tab_run.1.underline, None, "rejected trailing tab drops revised underline");
+}
+
 /// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
 #[test]
 fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
@@ -3715,4 +3865,50 @@ fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
     assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && compared.text[r].contains('X')));
     assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && c.bold == Some(true) && compared.text[r].contains('X')));
     assert!(compared.run_ranges().any(|(r, c)| c.ins.is_some() && compared.text[r].contains("other")));
+}
+
+/// A Latin paragraph that merely contains a full-width colon and a short CJK name must still
+/// diff by word: the changed word is marked whole, not split into sub-word fragments (#10471).
+#[test]
+fn compare_latin_paragraph_with_cjk_name_and_fullwidth_colon_diffs_by_word() {
+    let mut s = Session::new(Document::from_text("Please ask 张伟 to file the budget： today."));
+    s.run("review.compare", &json!({"text": "Please ask 张伟 to file the budgets： today."})).unwrap();
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let marked = |pick: fn(&wordcraft_doc::CharProps) -> bool| -> String {
+        p.run_ranges().filter(|(_, c)| pick(c)).map(|(r, _)| p.text[r].to_string()).collect()
+    };
+    let deleted = marked(|c| c.del.is_some());
+    let inserted = marked(|c| c.ins.is_some());
+    let unmarked = marked(|c| c.ins.is_none() && c.del.is_none());
+
+    assert!(deleted.contains("budget："), "the whole original word must be deleted, got {deleted:?}");
+    assert!(inserted.contains("budgets："), "the whole revised word must be inserted, got {inserted:?}");
+    assert!(!unmarked.contains("budget"), "no part of the changed word stays unmarked, got {unmarked:?}");
+    assert!(unmarked.contains("Please ask 张伟 to file the"), "unchanged text stays plain, got {unmarked:?}");
+    assert!(unmarked.contains("today."), "unchanged text stays plain, got {unmarked:?}");
+}
+
+/// An explicit `"level": "word"` is honoured even for a purely CJK paragraph, which by
+/// default diffs by character: with no spaces the paragraph is one word token, so it is
+/// marked as a whole instead of character by character (#10471).
+#[test]
+fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
+    let mut s = Session::new(Document::from_text("会议改到周三下午。"));
+    let r = s.run("review.compare", &json!({"text": "会议改到周四下午。", "level": "word"})).unwrap();
+    assert_eq!(r["characterFallback"].as_u64(), Some(0));
+    let not_honoured = r["notHonoured"].as_array().expect("notHonoured array");
+    assert!(!not_honoured.iter().any(|v| v == "level"), "explicit word level must not be reported as not honoured");
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let marked = |pick: fn(&wordcraft_doc::CharProps) -> bool| -> String {
+        p.run_ranges().filter(|(_, c)| pick(c)).map(|(r, _)| p.text[r].to_string()).collect()
+    };
+    let deleted = marked(|c| c.del.is_some());
+    let inserted = marked(|c| c.ins.is_some());
+    let unmarked = marked(|c| c.ins.is_none() && c.del.is_none());
+
+    assert!(deleted.contains("三"), "the original paragraph is deleted as one word, got {deleted:?}");
+    assert!(inserted.contains("四"), "the revised paragraph is inserted as one word, got {inserted:?}");
+    assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
 }
